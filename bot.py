@@ -1,10 +1,12 @@
 import os
+import html
+import re
 import logging
 import datetime
 import requests
 import pytz
 from telegram import Update
-from telegram.ext import Application, CommandHandler, ContextTypes
+from telegram.ext import Application, CommandHandler, ContextTypes, filters
 
 logging.basicConfig(
     format="%(asctime)s - %(levelname)s - %(message)s",
@@ -17,6 +19,20 @@ CHAT_ID    = os.environ["CHAT_ID"]
 FMP_KEY    = os.environ["FMP_KEY"]
 NEWS_KEY   = os.environ.get("NEWSAPI_KEY", "")
 CHILE_TZ   = pytz.timezone("America/Santiago")
+
+# Solo el chat/usuario configurado puede disparar comandos. Sin esto,
+# cualquiera que encuentre el bot ejecuta /briefing y quema la cuota de
+# FMP + NewsAPI del propietario.
+OWNER = filters.User(user_id=int(CHAT_ID)) | filters.Chat(chat_id=int(CHAT_ID))
+
+# El ticker va dentro del path de la URL de FMP: sin validar, un valor
+# como "../../v3/account" llega a otro endpoint con la key del propietario.
+TICKER_RE = re.compile(r"^[A-Z0-9]{1,12}$")
+
+
+def esc(value) -> str:
+    """Escapa texto de terceros antes de mandarlo con parse_mode=HTML."""
+    return html.escape(str(value if value is not None else ""))
 
 
 # ── Helpers de datos ─────────────────────────────────────────
@@ -66,18 +82,18 @@ def build_briefing():
             pct   = round(p.get("changesPercentage", 0), 2)
             price = round(p.get("price", 0), 2)
             e     = "🟢" if pct >= 0 else "🔴"
-            msg  += f"{e} <b>{p.get('symbol')}</b>: ${price:,.2f} ({pct:+.2f}%)\n"
+            msg  += f"{e} <b>{esc(p.get('symbol'))}</b>: ${price:,.2f} ({pct:+.2f}%)\n"
 
     # Noticias financieras
     msg += "\n💼 <b>NOTICIAS FINANCIERAS</b>\n"
     if isinstance(fin_news, list):
         for n in fin_news[:3]:
-            msg += f"• {n.get('title', '')}\n"
+            msg += f"• {esc(n.get('title', ''))}\n"
 
     # Geopolítica
     msg += "\n🌍 <b>GEOPOLÍTICA</b>\n"
     for a in geo_news.get("articles", [])[:3]:
-        msg += f"• {a.get('title', '')}\n"
+        msg += f"• {esc(a.get('title', ''))}\n"
 
     msg += "\n<i>Ari — Asistente Virtual 🤖</i>"
     return msg
@@ -102,7 +118,7 @@ async def job_alertas(context):
         pct   = round(p.get("changesPercentage", 0), 2)
         price = round(p.get("price", 0), 2)
         e     = "🚀" if pct >= 0 else "📉"
-        msg  += f"{e} <b>{p.get('symbol')}</b>: ${price:,.2f} ({pct:+.2f}%)\n"
+        msg  += f"{e} <b>{esc(p.get('symbol'))}</b>: ${price:,.2f} ({pct:+.2f}%)\n"
     now  = datetime.datetime.now(CHILE_TZ).strftime("%H:%M")
     msg += f"\n<i>{now} hrs — Ari Monitor</i>"
     await context.bot.send_message(chat_id=CHAT_ID, text=msg, parse_mode="HTML")
@@ -122,6 +138,11 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def cmd_precio(update: Update, context: ContextTypes.DEFAULT_TYPE):
     ticker = context.args[0].upper() if context.args else "BTCUSD"
+    if not TICKER_RE.match(ticker):
+        await update.message.reply_text(
+            "❌ Ticker inválido.\nEjemplos: BTCUSD · ETHUSD · AAPL · SPY"
+        )
+        return
     try:
         res = requests.get(
             f"https://financialmodelingprep.com/api/v3/quote/{ticker}?apikey={FMP_KEY}",
@@ -135,7 +156,7 @@ async def cmd_precio(update: Update, context: ContextTypes.DEFAULT_TYPE):
             low   = round(p.get("dayLow", 0), 2)
             e     = "🟢" if pct >= 0 else "🔴"
             msg   = (
-                f"{e} <b>{p.get('symbol')}</b>\n"
+                f"{e} <b>{esc(p.get('symbol'))}</b>\n"
                 f"💵 Precio: ${price:,.2f}\n"
                 f"📈 Cambio 24h: {pct:+.2f}%\n"
                 f"📊 Máx: ${high:,.2f} / Mín: ${low:,.2f}"
@@ -157,7 +178,7 @@ async def cmd_mercado(update: Update, context: ContextTypes.DEFAULT_TYPE):
         pct   = round(p.get("changesPercentage", 0), 2)
         price = round(p.get("price", 0), 2)
         e     = "🟢" if pct >= 0 else "🔴"
-        msg  += f"{e} <b>{p.get('symbol')}</b>: ${price:,.2f} ({pct:+.2f}%)\n"
+        msg  += f"{e} <b>{esc(p.get('symbol'))}</b>: ${price:,.2f} ({pct:+.2f}%)\n"
     await update.message.reply_text(msg, parse_mode="HTML")
 
 async def cmd_noticias(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -168,7 +189,7 @@ async def cmd_noticias(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     msg = "🌍 <b>NOTICIAS GEOPOLÍTICAS</b>\n\n"
     for a in articles[:5]:
-        msg += f"• {a.get('title', '')}\n\n"
+        msg += f"• {esc(a.get('title', ''))}\n\n"
     await update.message.reply_text(msg, parse_mode="HTML")
 
 async def cmd_briefing(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -181,12 +202,12 @@ async def cmd_briefing(update: Update, context: ContextTypes.DEFAULT_TYPE):
 def main():
     app = Application.builder().token(BOT_TOKEN).build()
 
-    # Handlers
-    app.add_handler(CommandHandler(["start", "ayuda"], cmd_start))
-    app.add_handler(CommandHandler("precio",   cmd_precio))
-    app.add_handler(CommandHandler("mercado",  cmd_mercado))
-    app.add_handler(CommandHandler("noticias", cmd_noticias))
-    app.add_handler(CommandHandler("briefing", cmd_briefing))
+    # Handlers: todos restringidos al propietario
+    app.add_handler(CommandHandler(["start", "ayuda"], cmd_start,    filters=OWNER))
+    app.add_handler(CommandHandler("precio",   cmd_precio,   filters=OWNER))
+    app.add_handler(CommandHandler("mercado",  cmd_mercado,  filters=OWNER))
+    app.add_handler(CommandHandler("noticias", cmd_noticias, filters=OWNER))
+    app.add_handler(CommandHandler("briefing", cmd_briefing, filters=OWNER))
 
     # Jobs programados
     jq = app.job_queue
